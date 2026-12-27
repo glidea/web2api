@@ -62,12 +62,13 @@ test.afterAll(async (): Promise<void> => {
 
 test("loads the extension in a dedicated logged-in ChatGPT profile", async (): Promise<void> => {
   test.setTimeout(30_000);
-  await page.locator('#prompt-textarea:visible, textarea[data-testid=composer]:visible, [contenteditable=true]:visible, [data-testid="login-button"]:visible').first().waitFor({ state: "visible", timeout: 15_000 });
+  const composer: string = '#prompt-textarea:visible, textarea[data-testid=composer]:visible, [data-composer-input] [contenteditable=true][role=textbox]:visible, .ProseMirror[contenteditable=true][role=textbox]:visible, [contenteditable=true]:visible';
+  await page.locator(`${composer}, [data-testid="login-button"]:visible`).first().waitFor({ state: "visible", timeout: 15_000 });
   if (await page.locator('[data-testid="login-button"]:visible').count() > 0) {
     throw new Error("ChatGPT profile is logged out. Run pnpm test:smoke:chatgpt:setup first");
   }
-  await expect(page.locator("#prompt-textarea:visible, textarea[data-testid=composer]:visible, [contenteditable=true]:visible").first()).toBeVisible();
-  await expect(page.locator('input[data-testid="upload-photos-input"], input[data-testid="upload-input"]').first()).toBeAttached();
+  await expect(page.locator(composer).first()).toBeVisible();
+  await expect(page.locator('input[data-testid="upload-photos-input"], input[data-testid="upload-input"], input[type="file"][accept*="image"]').first()).toBeAttached();
   await waitForWorkers();
 });
 

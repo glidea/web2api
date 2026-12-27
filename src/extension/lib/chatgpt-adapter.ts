@@ -154,11 +154,20 @@ async function openAdvancedPickerOptions(documentRoot: Document): Promise<void> 
 }
 
 function findModelMenuButton(documentRoot: Document): HTMLElement | null {
-  const legacyButton: HTMLElement | null = documentRoot.querySelector("[data-testid=model-switcher-dropdown-button]");
+  const legacyButton: HTMLElement | null = documentRoot.querySelector<HTMLElement>("[data-testid=model-switcher-dropdown-button]");
   if (legacyButton !== null) {
     return legacyButton;
   }
-  return documentRoot.querySelector<HTMLElement>("[data-animated-slider-trigger]")?.closest<HTMLElement>("button") ?? null;
+  const sliderButton: HTMLElement | null = documentRoot.querySelector<HTMLElement>("[data-animated-slider-trigger]")?.closest<HTMLElement>("button") ?? null;
+  if (sliderButton !== null) {
+    return sliderButton;
+  }
+  const labelButton: HTMLElement | null = documentRoot.querySelector<HTMLElement>('[aria-label="Select ChatGPT model"]');
+  if (labelButton !== null) {
+    return labelButton.closest<HTMLElement>("button") ?? labelButton;
+  }
+  const navigationTarget: HTMLElement | null = documentRoot.querySelector<HTMLElement>('[data-composer-navigation-target="reasoning"]');
+  return navigationTarget?.closest<HTMLElement>("button") ?? navigationTarget ?? null;
 }
 
 async function openPickerSubmenu(documentRoot: Document, index: number): Promise<HTMLElement[]> {
@@ -223,7 +232,18 @@ function reasoningEffortFromMenuItem(element: HTMLElement): string {
 }
 
 export async function uploadImages(documentRoot: Document, images: ImagePayload[]): Promise<void> {
-  const input: HTMLInputElement | null = documentRoot.querySelector("input[data-testid=upload-photos-input], input[data-testid=upload-input]");
+  let input: HTMLInputElement | null = findUploadInput(documentRoot);
+  if (input === null) {
+    const addContextButton: HTMLElement | null = documentRoot.querySelector<HTMLElement>('[data-composer-navigation-target="add-context"], button[aria-label="Add files and more"]');
+    addContextButton?.click();
+    const deadline: number = Date.now() + 1_500;
+    while (input === null && Date.now() < deadline) {
+      await new Promise<void>((resolve): void => {
+        setTimeout(resolve, 25);
+      });
+      input = findUploadInput(documentRoot);
+    }
+  }
   if (input === null) {
     throw new Error("upload_input_not_found");
   }
@@ -236,25 +256,142 @@ export async function uploadImages(documentRoot: Document, images: ImagePayload[
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-export async function submitPrompt(documentRoot: Document, prompt: string): Promise<void> {
-  const composer: HTMLElement | null = documentRoot.querySelector("#prompt-textarea, textarea[data-testid=composer]");
-  if (composer === null) {
-    throw new Error("composer_not_found");
+function findUploadInput(documentRoot: Document): HTMLInputElement | null {
+  const legacyInput: HTMLInputElement | null = documentRoot.querySelector<HTMLInputElement>("input[data-testid=upload-photos-input], input[data-testid=upload-input]");
+  if (legacyInput !== null) {
+    return legacyInput;
   }
+  const candidates: HTMLInputElement[] = Array.from(documentRoot.querySelectorAll<HTMLInputElement>('input[type="file"]'))
+    .filter((input: HTMLInputElement): boolean => !input.disabled && acceptsImages(input));
+  return candidates.find((input: HTMLInputElement): boolean => input.multiple && input.getAttribute("capture") === null && acceptsOnlyImages(input))
+    ?? candidates.find((input: HTMLInputElement): boolean => input.multiple && input.getAttribute("capture") === null)
+    ?? candidates.find((input: HTMLInputElement): boolean => input.multiple)
+    ?? candidates.find((input: HTMLInputElement): boolean => input.getAttribute("capture") === null)
+    ?? candidates[0]
+    ?? null;
+}
+
+function acceptsImages(input: HTMLInputElement): boolean {
+  const accept: string = input.accept.trim().toLowerCase();
+  if (accept === "") {
+    return true;
+  }
+  return accept.split(",").some((value: string): boolean => {
+    const token: string = value.trim();
+    return token === "image/*" || token.startsWith("image/");
+  });
+}
+
+function acceptsOnlyImages(input: HTMLInputElement): boolean {
+  const accept: string = input.accept.trim().toLowerCase();
+  return accept.length > 0 && accept.split(",").every((value: string): boolean => {
+    const token: string = value.trim();
+    return token === "image/*" || token.startsWith("image/");
+  });
+}
+
+export async function submitPrompt(documentRoot: Document, prompt: string): Promise<void> {
+  let preparedComposer: HTMLElement | undefined;
+  let lastInsertAt: number = 0;
+  const deadline: number = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const composer: HTMLElement | null = findComposer(documentRoot);
+    if (composer !== null && composer !== preparedComposer) {
+      insertPrompt(composer, prompt);
+      preparedComposer = composer;
+      lastInsertAt = Date.now();
+      await new Promise<void>((resolve): void => {
+        setTimeout(resolve, 25);
+      });
+      continue;
+    }
+    if (composer === preparedComposer) {
+      const sendButton: HTMLButtonElement | null = findEnabledSendButton(documentRoot);
+      if (sendButton !== null) {
+        sendButton.click();
+        return;
+      }
+      const composerText: string = composer instanceof HTMLTextAreaElement ? composer.value : composer.textContent ?? "";
+      if (!composerText.includes(prompt) || Date.now() - lastInsertAt >= 1_000) {
+        insertPrompt(composer, prompt);
+        lastInsertAt = Date.now();
+      }
+    }
+    await new Promise<void>((resolve): void => {
+      setTimeout(resolve, 25);
+    });
+  }
+  throw new Error(preparedComposer === undefined ? "composer_not_found" : "send_button_not_found");
+}
+
+function findComposer(documentRoot: Document): HTMLElement | null {
+  return documentRoot.querySelector<HTMLElement>('[data-composer-input] [contenteditable="true"][role="textbox"]')
+    ?? documentRoot.querySelector<HTMLElement>('[data-composer-input] .ProseMirror[contenteditable="true"]')
+    ?? documentRoot.querySelector<HTMLElement>('[data-composer-input] [contenteditable="true"]')
+    ?? documentRoot.querySelector<HTMLElement>('[aria-label="Ask ChatGPT"][contenteditable="true"]')
+    ?? documentRoot.querySelector<HTMLElement>("#prompt-textarea")
+    ?? documentRoot.querySelector<HTMLElement>("textarea[data-testid=composer]");
+}
+
+function insertPrompt(composer: HTMLElement, prompt: string): void {
+  composer.focus();
   if (composer instanceof HTMLTextAreaElement) {
     composer.value = prompt;
-  } else {
-    composer.textContent = prompt;
+    composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+    composer.dispatchEvent(new Event("change", { bubbles: true }));
+    return;
   }
-  composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  const ownerDocument: Document = composer.ownerDocument;
+  const selection: Selection | null = ownerDocument.getSelection();
+  if (selection !== null) {
+    const range: Range = ownerDocument.createRange();
+    range.selectNodeContents(composer);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  let inserted: boolean = false;
+  if (typeof ownerDocument.execCommand === "function") {
+    try {
+      inserted = ownerDocument.execCommand("insertText", false, prompt);
+    } catch {
+      inserted = false;
+    }
+  }
+  if (!inserted) {
+    composer.textContent = prompt;
+    composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+  }
   composer.dispatchEvent(new Event("change", { bubbles: true }));
-  const sendButton: HTMLButtonElement = await waitForElement<HTMLButtonElement>(documentRoot, "button[data-testid=send-button]", 2_000, "send_button_not_found");
-  sendButton.click();
+}
+
+function findEnabledSendButton(documentRoot: Document): HTMLButtonElement | null {
+  const legacyButton: HTMLButtonElement | null = documentRoot.querySelector<HTMLButtonElement>("button[data-testid=send-button]");
+  if (legacyButton !== null && !legacyButton.disabled && legacyButton.getAttribute("aria-disabled") !== "true") {
+    return legacyButton;
+  }
+  return Array.from(documentRoot.querySelectorAll<HTMLButtonElement>("button[data-composer-primary-action]"))
+    .find((button: HTMLButtonElement): boolean => !button.disabled
+      && button.getAttribute("aria-disabled") !== "true"
+      && !button.hasAttribute("data-composer-voice-start")
+      && !isStopPrimaryAction(button)) ?? null;
+}
+
+function findStopButton(documentRoot: Document): HTMLElement | null {
+  const legacyButton: HTMLElement | null = documentRoot.querySelector<HTMLElement>("button[data-testid=stop-button]");
+  if (legacyButton !== null) {
+    return legacyButton;
+  }
+  return Array.from(documentRoot.querySelectorAll<HTMLElement>("button[data-composer-primary-action]"))
+    .find(isStopPrimaryAction) ?? null;
+}
+
+function isStopPrimaryAction(button: HTMLElement): boolean {
+  const label: string = button.getAttribute("aria-label")?.trim().toLowerCase() ?? "";
+  return label === "stop" || label.startsWith("stop ");
 }
 
 export function cancelGeneration(documentRoot: Document): void {
-  const stopButton: HTMLButtonElement | null = documentRoot.querySelector("button[data-testid=stop-button]");
-  stopButton?.click();
+  findStopButton(documentRoot)?.click();
 }
 
 export async function streamAssistantText(documentRoot: Document, previousMessageCount: number, onDelta: (delta: string) => void | Promise<void>): Promise<string> {
@@ -288,7 +425,7 @@ export async function streamAssistantText(documentRoot: Document, previousMessag
       stableText = currentText;
       stableReads = 0;
     }
-    const stopButton: HTMLElement | null = documentRoot.querySelector("[data-testid=stop-button]");
+    const stopButton: HTMLElement | null = findStopButton(documentRoot);
     if (stableText.length > 0 && stableReads >= 2 && stopButton === null) {
       return stableText;
     }
@@ -300,6 +437,10 @@ export async function streamAssistantText(documentRoot: Document, previousMessag
 }
 
 function getAssistantTextNode(assistant: HTMLElement): HTMLElement | undefined {
+  const textStyleRoot: HTMLElement | null = assistant.querySelector<HTMLElement>('[data-markdown-text-style="assistant-message"]');
+  if (textStyleRoot !== null) {
+    return textStyleRoot;
+  }
   const markdown: HTMLElement | null = assistant.querySelector<HTMLElement>(".markdown");
   if (markdown !== null) {
     return markdown;
@@ -312,7 +453,12 @@ function getAssistantMessages(documentRoot: Document): HTMLElement[] {
   if (turns.length > 0) {
     return turns;
   }
-  return Array.from(documentRoot.querySelectorAll<HTMLElement>("[data-message-author-role=assistant]"));
+  const legacyTurns: HTMLElement[] = Array.from(documentRoot.querySelectorAll<HTMLElement>("[data-message-author-role=assistant]"));
+  if (legacyTurns.length > 0) {
+    return legacyTurns;
+  }
+  return Array.from(documentRoot.querySelectorAll<HTMLElement>('[data-transcript-key^="assistant-message-"]'))
+    .filter((element: HTMLElement): boolean => element.closest("[inert]") === null);
 }
 
 export async function waitForGeneratedImage(documentRoot: Document, previousMessageCount: number): Promise<Uint8Array> {
@@ -320,7 +466,7 @@ export async function waitForGeneratedImage(documentRoot: Document, previousMess
   while (Date.now() < deadline) {
     const assistant: HTMLElement | undefined = getAssistantMessages(documentRoot)[previousMessageCount];
     const image: HTMLImageElement | null = assistant?.querySelector<HTMLImageElement>("img[src]") ?? null;
-    const stopButton: HTMLElement | null = documentRoot.querySelector("[data-testid=stop-button]");
+    const stopButton: HTMLElement | null = findStopButton(documentRoot);
     if (image !== null && stopButton === null) {
       return await readImage(image);
     }
@@ -338,20 +484,6 @@ async function readImage(image: HTMLImageElement): Promise<Uint8Array> {
   }
   const response: Response = await fetch(source);
   return new Uint8Array(await response.arrayBuffer());
-}
-
-async function waitForElement<T extends Element>(documentRoot: Document, selector: string, timeout: number, errorCode: string): Promise<T> {
-  const deadline: number = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const element: T | null = documentRoot.querySelector<T>(selector);
-    if (element !== null) {
-      return element;
-    }
-    await new Promise<void>((resolve): void => {
-      setTimeout(resolve, 25);
-    });
-  }
-  throw new Error(errorCode);
 }
 
 function decodeDataUrl(source: string): Uint8Array {
