@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AssistantTextReader,
+  getAssistantMessageCount,
   getCapabilities,
   isChatGPTLoggedIn,
   parseConversationId,
@@ -54,6 +55,42 @@ describe("ChatGPT adapter", (): void => {
     expect(input.files).toHaveLength(2);
     expect(input.files?.[0]?.name).toBe("first.png");
     expect(input.files?.[1]?.name).toBe("second.jpg");
+  });
+
+  it("uploads images through the new hidden file input controls", async (): Promise<void> => {
+    createPage(`
+      <div data-composer-input-layout="multiline">
+        <input id="camera" type="file" class="hidden" accept="image/*" capture="environment" aria-label="Take a photo" />
+        <input id="media" type="file" class="hidden" accept="image/*,video/*" multiple aria-label="Attach photos or videos" />
+        <input id="photos" type="file" class="hidden" accept="image/*" multiple aria-label="Attach photos" />
+        <input id="files" type="file" class="hidden" accept=".pdf" multiple aria-label="Attach files" />
+      </div>
+      <button data-composer-navigation-target="add-context" aria-label="Add files and more"></button>
+    `);
+    const image: ImagePayload = { bytes: new Uint8Array([1, 2]), mediaType: "image/png", name: "photo.png" };
+    await uploadImages(document, [image]);
+    const photos: HTMLInputElement = document.querySelector("#photos") as HTMLInputElement;
+    expect(photos.files).toHaveLength(1);
+    expect(photos.files?.[0]?.name).toBe("photo.png");
+    expect((document.querySelector("#camera") as HTMLInputElement).files).toHaveLength(0);
+    expect((document.querySelector("#media") as HTMLInputElement).files).toHaveLength(0);
+    expect((document.querySelector("#files") as HTMLInputElement).files).toHaveLength(0);
+  });
+
+  it("opens the new add-context menu when no file input is mounted yet", async (): Promise<void> => {
+    createPage('<button data-composer-navigation-target="add-context" aria-label="Add files and more"></button>');
+    const button: HTMLButtonElement = document.querySelector("[data-composer-navigation-target=add-context]") as HTMLButtonElement;
+    button.addEventListener("click", (): void => {
+      const input: HTMLInputElement = document.createElement("input");
+      input.type = "file";
+      input.multiple = true;
+      input.accept = "image/*";
+      input.id = "late-photos";
+      document.body.append(input);
+    });
+    const image: ImagePayload = { bytes: new Uint8Array([1, 2]), mediaType: "image/png", name: "late.png" };
+    await uploadImages(document, [image]);
+    expect((document.querySelector("#late-photos") as HTMLInputElement).files?.[0]?.name).toBe("late.png");
   });
 
   it("scans and selects models from the real ChatGPT menu structure", async (): Promise<void> => {
@@ -142,7 +179,93 @@ describe("ChatGPT adapter", (): void => {
     expect(selectedEffort).toBe("High");
   });
 
-  it("submits prompt through the page composer", async (): Promise<void> => {
+  it("opens and closes the new composer model trigger while scanning capabilities", async (): Promise<void> => {
+    createPage('<button aria-label="Select ChatGPT model" data-composer-navigation-target="reasoning"></button>');
+    const button: HTMLElement = document.querySelector("[data-composer-navigation-target=reasoning]") as HTMLElement;
+    button.addEventListener("click", (): void => {
+      if (document.querySelector('[role="menu"]') !== null) {
+        document.querySelector('[role="menu"]')?.remove();
+        return;
+      }
+      const menu: HTMLElement = document.createElement("div");
+      menu.setAttribute("role", "menu");
+      menu.innerHTML = '<div role="menuitemradio"><span>GPT-5.6 Sol</span></div>';
+      document.body.append(menu);
+    });
+    expect(await getCapabilities(document)).toEqual({ models: ["gpt-5.6-sol"], reasoningEfforts: [] });
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it("re-inserts the prompt when the composer loses it before enabling send", async (): Promise<void> => {
+    createPage(`<div data-composer-input><div class="ProseMirror" contenteditable="true" role="textbox" aria-label="Ask ChatGPT"></div></div><button data-composer-primary-action aria-label="Start Voice" data-composer-voice-start="true"></button>`);
+    const composer: HTMLElement = document.querySelector(".ProseMirror") as HTMLElement;
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
+    let inputs: number = 0;
+    let clicks: number = 0;
+    button.addEventListener("click", (): void => {
+      clicks += 1;
+    });
+    composer.addEventListener("input", (): void => {
+      inputs += 1;
+      if (inputs === 1) {
+        composer.textContent = "";
+        return;
+      }
+      button.removeAttribute("data-composer-voice-start");
+      button.setAttribute("aria-label", "Send");
+    });
+    await submitPrompt(document, "hello");
+    expect(composer.textContent).toBe("hello");
+    expect(inputs).toBe(2);
+    expect(clicks).toBe(1);
+  });
+
+  it("re-inserts the prompt when send stays disabled after the first insert", async (): Promise<void> => {
+    createPage(`<div data-composer-input><div class="ProseMirror" contenteditable="true" role="textbox" aria-label="Ask ChatGPT"></div></div><button data-composer-primary-action aria-label="Start Voice" data-composer-voice-start="true"></button>`);
+    const composer: HTMLElement = document.querySelector(".ProseMirror") as HTMLElement;
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
+    let inputs: number = 0;
+    let clicks: number = 0;
+    button.addEventListener("click", (): void => {
+      clicks += 1;
+    });
+    composer.addEventListener("input", (): void => {
+      inputs += 1;
+      if (inputs < 2) {
+        return;
+      }
+      button.removeAttribute("data-composer-voice-start");
+      button.setAttribute("aria-label", "Send");
+    });
+    await submitPrompt(document, "hello");
+    expect(composer.textContent).toBe("hello");
+    expect(clicks).toBe(1);
+  });
+
+  it("waits for the new composer to mount before submitting", async (): Promise<void> => {
+    createPage('<button data-composer-primary-action aria-label="Start Voice" data-composer-voice-start="true"></button>');
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
+    let clicks: number = 0;
+    button.addEventListener("click", (): void => {
+      clicks += 1;
+    });
+    setTimeout((): void => {
+      const wrapper: HTMLElement = document.createElement("div");
+      wrapper.setAttribute("data-composer-input", "");
+      wrapper.innerHTML = '<div class="ProseMirror" contenteditable="true" role="textbox" aria-label="Ask ChatGPT"></div>';
+      document.body.append(wrapper);
+      const composer: HTMLElement = wrapper.querySelector(".ProseMirror") as HTMLElement;
+      composer.addEventListener("input", (): void => {
+        button.removeAttribute("data-composer-voice-start");
+        button.setAttribute("aria-label", "Send");
+      });
+    }, 80);
+    await submitPrompt(document, "hello");
+    expect(document.querySelector(".ProseMirror")?.textContent).toBe("hello");
+    expect(clicks).toBe(1);
+  });
+
+  it("submits prompt through the legacy page composer", async (): Promise<void> => {
     createPage('<div id="prompt-textarea" contenteditable="true"></div><button data-testid="send-button"></button>');
     const button: HTMLButtonElement = document.querySelector("[data-testid=send-button]") as HTMLButtonElement;
     const composer: HTMLElement = document.querySelector("#prompt-textarea") as HTMLElement;
@@ -160,9 +283,106 @@ describe("ChatGPT adapter", (): void => {
     expect(clicks).toBe(1);
   });
 
-  it("clicks the page stop button when generation is cancelled", (): void => {
+  it("submits prompt through the new ProseMirror composer and primary action", async (): Promise<void> => {
+    createPage(`
+      <div data-composer-input-layout="multiline">
+        <div data-composer-input>
+          <div class="ProseMirror" contenteditable="true" role="textbox" aria-label="Ask ChatGPT" data-composer-markdown="true"></div>
+        </div>
+      </div>
+      <button data-composer-primary-action aria-label="Start Voice" data-composer-voice-start="true"></button>
+    `);
+    const composer: HTMLElement = document.querySelector(".ProseMirror") as HTMLElement;
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
+    let inputEvents: number = 0;
+    let clicks: number = 0;
+    composer.addEventListener("input", (): void => {
+      inputEvents += 1;
+      button.removeAttribute("data-composer-voice-start");
+      button.setAttribute("aria-label", "Send");
+    });
+    button.addEventListener("click", (): void => {
+      clicks += 1;
+    });
+    await submitPrompt(document, "hello");
+    expect(composer.textContent).toBe("hello");
+    expect(inputEvents).toBe(1);
+    expect(button.getAttribute("aria-label")).toBe("Send");
+    expect(clicks).toBe(1);
+  });
+
+  it("uses execCommand to insert text into a ProseMirror composer when available", async (): Promise<void> => {
+    createPage(`
+      <div data-composer-input>
+        <div class="ProseMirror" contenteditable="true" role="textbox" aria-label="Ask ChatGPT"></div>
+      </div>
+      <button data-composer-primary-action aria-label="Stop"></button>
+    `);
+    const composer: HTMLElement = document.querySelector(".ProseMirror") as HTMLElement;
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
+    let commands: string[] = [];
+    let inputEvents: number = 0;
+    composer.addEventListener("input", (): void => {
+      inputEvents += 1;
+      button.setAttribute("aria-label", "Send");
+    });
+    const originalExecCommand: typeof document.execCommand | undefined = document.execCommand;
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: (command: string, _showUi: boolean, value: string): boolean => {
+        commands.push(`${command}:${value}`);
+        composer.textContent = value;
+        composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+        return true;
+      }
+    });
+    try {
+      await submitPrompt(document, "hello");
+    } finally {
+      if (originalExecCommand === undefined) {
+        Reflect.deleteProperty(document, "execCommand");
+      } else {
+        Object.defineProperty(document, "execCommand", { configurable: true, value: originalExecCommand });
+      }
+    }
+    expect(commands).toEqual(["insertText:hello"]);
+    expect(composer.textContent).toBe("hello");
+    expect(inputEvents).toBe(1);
+  });
+
+  it("waits for a disabled primary action to become an enabled send button", async (): Promise<void> => {
+    createPage(`
+      <div data-composer-input>
+        <div class="ProseMirror" contenteditable="true" role="textbox" aria-label="Ask ChatGPT"></div>
+      </div>
+      <button data-composer-primary-action aria-label="Send" disabled></button>
+    `);
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
+    let clicks: number = 0;
+    button.addEventListener("click", (): void => {
+      clicks += 1;
+    });
+    setTimeout((): void => {
+      button.disabled = false;
+    }, 60);
+    await submitPrompt(document, "hello");
+    expect(clicks).toBe(1);
+  });
+
+  it("clicks the legacy page stop button when generation is cancelled", (): void => {
     createPage('<button data-testid="stop-button"></button>');
     const button: HTMLButtonElement = document.querySelector("[data-testid=stop-button]") as HTMLButtonElement;
+    let clicks: number = 0;
+    button.addEventListener("click", (): void => {
+      clicks += 1;
+    });
+    cancelGeneration(document);
+    expect(clicks).toBe(1);
+  });
+
+  it("clicks the new primary stop action when generation is cancelled", (): void => {
+    createPage('<button data-composer-primary-action aria-label="Stop"></button>');
+    const button: HTMLButtonElement = document.querySelector("[data-composer-primary-action]") as HTMLButtonElement;
     let clicks: number = 0;
     button.addEventListener("click", (): void => {
       clicks += 1;
@@ -192,8 +412,55 @@ describe("ChatGPT adapter", (): void => {
     expect(deltas.join("")).toBe("Hello");
   });
 
-  it("ignores transient status text outside the assistant markdown", async (): Promise<void> => {
-    createPage('<button data-testid="stop-button"></button>');
+  it("streams assistant text from the new virtualized turn structure", async (): Promise<void> => {
+    createPage('<button data-composer-primary-action aria-label="Stop"></button>');
+    const deltas: string[] = [];
+    setTimeout((): void => {
+      const turn: HTMLElement = document.createElement("div");
+      turn.dataset.turnKey = "turn-1";
+      turn.innerHTML = '<div data-transcript-key="assistant-message-0" data-turn-response="answer"><div data-markdown-text-style="assistant-message"><p>Hel</p></div></div>';
+      document.body.append(turn);
+    }, 10);
+    setTimeout((): void => {
+      const paragraph: HTMLElement = document.querySelector('[data-transcript-key="assistant-message-0"] p') as HTMLElement;
+      paragraph.textContent = "Hello";
+      const stopButton: HTMLElement = document.querySelector("[data-composer-primary-action]") as HTMLElement;
+      stopButton.setAttribute("data-composer-voice-start", "true");
+      stopButton.setAttribute("aria-label", "Start Voice");
+    }, 150);
+    expect(getAssistantMessageCount(document)).toBe(0);
+    const text: string = await streamAssistantText(document, 0, (delta: string): void => {
+      deltas.push(delta);
+    });
+    expect(text).toBe("Hello");
+    expect(deltas.join("")).toBe("Hello");
+  });
+
+  it("streams assistant text from the new markdown text-style root", async (): Promise<void> => {
+    createPage('<button data-composer-primary-action aria-label="Stop"></button>');
+    const deltas: string[] = [];
+    setTimeout((): void => {
+      const answer: HTMLElement = document.createElement("section");
+      answer.dataset.turn = "assistant";
+      answer.innerHTML = '<div data-markdown-text-style="assistant-message"><p>Hel</p></div>';
+      document.body.append(answer);
+    }, 10);
+    setTimeout((): void => {
+      const paragraph: HTMLElement = document.querySelector('[data-markdown-text-style="assistant-message"] p') as HTMLElement;
+      paragraph.textContent = "Hello";
+      const stopButton: HTMLElement = document.querySelector("[data-composer-primary-action]") as HTMLElement;
+      stopButton.setAttribute("data-composer-voice-start", "true");
+      stopButton.setAttribute("aria-label", "Start Voice");
+    }, 150);
+    const text: string = await streamAssistantText(document, 0, (delta: string): void => {
+      deltas.push(delta);
+    });
+    expect(text).toBe("Hello");
+    expect(deltas.join("")).toBe("Hello");
+  });
+
+  it("ignores transient status text outside the assistant markdown and new primary stop action", async (): Promise<void> => {
+    createPage('<button data-composer-primary-action aria-label="Stop"></button>');
     const deltas: string[] = [];
     setTimeout((): void => {
       const answer: HTMLElement = document.createElement("section");
@@ -204,7 +471,10 @@ describe("ChatGPT adapter", (): void => {
     setTimeout((): void => {
       const answer: HTMLElement = document.querySelector("section[data-turn=assistant]") as HTMLElement;
       answer.innerHTML = '<div class="markdown"><p>Final answer</p></div>';
-      document.querySelector("[data-testid=stop-button]")?.remove();
+      const stopButton: HTMLElement = document.querySelector("[data-composer-primary-action]") as HTMLElement;
+      stopButton.removeAttribute("aria-label");
+      stopButton.setAttribute("data-composer-voice-start", "true");
+      stopButton.setAttribute("aria-label", "Start Voice");
     }, 150);
     const text: string = await streamAssistantText(document, 0, (delta: string): void => {
       deltas.push(delta);
